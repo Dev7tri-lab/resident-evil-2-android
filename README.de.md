@@ -61,6 +61,11 @@ Wähle in Steam den Beta-Branch **`dx11_non-rt`** (DirectX 11 ohne Raytracing) u
 - `re2.exe` (~150,7 MB, DX11-Non-RT-Build)
 - `re_chunk_000.pak` (~23,0 GB) + ggf. `patch_*.pak` & `re2_config_default.ini`
 
+## Mod-Kompatibilität
+
+- **Spieldaten:** Bei [einem Test auf dem RedMagic 11S Pro](https://github.com/zwaetschge/resident-evil-2-android/issues/44) mit v0.3.9 funktionierte Infinite Ammo (non-RT) mit den von Fluffy Mod Manager geänderten PAK-Dateien und dem zugehörigen Ordner `natives`. Der Ordner `natives` allein reichte nicht aus.
+- **REFramework:** Die regulären Android-APKs v0.3.12 und v0.3.13 verarbeiten DirectInput intern. Eine neben `re2.exe` abgelegte `dinput8.dll` von REFramework startet REFramework daher nicht. Das Menü und die Lua-Skripte sind auf diesem Weg nicht verfügbar.
+
 ## Selbst bauen (Docker — Linux, macOS & Windows/WSL2)
 
 ### Option A: Clean-Room-Lazy-JIT-APK (ohne PC-Spieldaten)

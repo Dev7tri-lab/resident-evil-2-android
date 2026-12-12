@@ -61,6 +61,11 @@ Switch your Steam copy to the **`dx11_non-rt`** beta branch (DirectX 11, non-ray
 - `re2.exe` (~150.7 MB, DX11 non-RT build)
 - `re_chunk_000.pak` (~23.0 GB) + any `patch_*.pak` and `re2_config_default.ini`
 
+## Mod compatibility
+
+- **Game data:** In [one RedMagic 11S Pro test](https://github.com/zwaetschge/resident-evil-2-android/issues/44) on v0.3.9, Infinite Ammo (non-RT) worked with the PAKs modified by Fluffy Mod Manager and the matching `natives` folder together. The `natives` folder alone did not work.
+- **REFramework:** The standard Android APKs v0.3.12 and v0.3.13 handle DirectInput internally. Placing REFramework’s `dinput8.dll` next to `re2.exe` does not start REFramework, so its menu and Lua scripts are unavailable through this setup.
+
 ## Building from Source (Docker — Linux, macOS & Windows/WSL2)
 
 ### Option A: Clean-Room Lazy JIT APK (Zero PC Game Files Needed)
