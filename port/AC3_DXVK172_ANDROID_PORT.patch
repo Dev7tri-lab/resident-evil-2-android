@@ -1,0 +1,427 @@
+--- a/gfx/dxvk9/CMakeLists.txt
++++ b/gfx/dxvk9/CMakeLists.txt
+@@ -10 +10 @@
+-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" WANT_SHA)
++file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/prepare172.py" WANT_SHA)
+@@ -41 +41 @@
+-add_library(ac_dxvk9 STATIC ${UTIL} ${GRAPHICS} ${CMAKE_CURRENT_SOURCE_DIR}/android_wsi.cpp)
++add_library(ac_dxvk9 STATIC ${UTIL} ${GRAPHICS} ${CMAKE_CURRENT_SOURCE_DIR}/android_wsi172.cpp)
+--- a/gfx/dxvk9/shaders.py
++++ b/gfx/dxvk9/shaders.py
+@@ -9,2 +9,6 @@
+-for directory in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d9/shaders", "src/d3d11/shaders"):
+-    for shader in sorted((root / directory).iterdir()):
++for directory in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d9/shaders",
++                  "src/d3d11/shaders", "src/dxgi/shaders"):
++    shader_dir = root / directory
++    if not shader_dir.is_dir():
++        continue
++    for shader in sorted(shader_dir.iterdir()):
+--- a/tools/build_lazy_all.sh
++++ b/tools/build_lazy_all.sh
+@@ -29 +29,2 @@
+-$PY gfx/dxvk9/prepare.py third_party/dxvk-native work/dxvk9-source
++rm -rf work/dxvk9-source
++$PY gfx/dxvk9/prepare172.py work/dxvk172-upstream third_party/dxvk-native work/dxvk9-source
+--- a/gfx/dxvk9/prepare172.py
++++ b/gfx/dxvk9/prepare172.py
+@@ -0,0 +1,305 @@
++"""Prepare upstream DXVK 1.7.2 with the Android-native compatibility layer."""
++import hashlib
++import pathlib
++import shutil
++import sys
++
++source, native, output = map(pathlib.Path, sys.argv[1:4])
++if (source / "RELEASE").read_text().strip() != "1.7.2":
++    raise SystemExit(f"Expected DXVK 1.7.2 source at {source}")
++if output.exists():
++    raise SystemExit(f"Refusing to overwrite prepared source: {output}")
++
++output.mkdir(parents=True)
++for directory in ("src", "include"):
++    shutil.copytree(source / directory, output / directory)
++shutil.copy2(source / "LICENSE", output / "LICENSE")
++shutil.copytree(native / "include/native", output / "include/native")
++
++for header in ("vulkan_android.h", "vulkan_xlib.h"):
++    shutil.copy2(pathlib.Path(__file__).parent / "include" / header,
++                 output / "include/vulkan" / header)
++
++platform_sources = (
++    "util_env_linux.cpp",
++    "util_luid_linux.cpp",
++    "util_string_linux.cpp",
++    "thread_native.cpp",
++)
++(output / "src/util/platform").mkdir(parents=True, exist_ok=True)
++for name in platform_sources:
++    shutil.copy2(native / "src/util/platform" / name,
++                 output / "src/util/platform" / name)
++
++
++def replace_once(relative, old, new):
++    path = output / relative
++    content = path.read_text()
++    if content.count(old) != 1:
++        raise SystemExit(f"Patch mismatch in {relative}: {old[:80]!r}")
++    path.write_text(content.replace(old, new, 1))
++
++
++def replace_all(relative, old, new, minimum=1):
++    path = output / relative
++    content = path.read_text()
++    count = content.count(old)
++    if count < minimum:
++        raise SystemExit(f"Patch mismatch in {relative}: {old[:80]!r}")
++    path.write_text(content.replace(old, new))
++
++
++# ARM builds do not have x86 intrinsics.
++replace_once("src/util/util_bit.h", "#pragma once",
++             "#pragma once\n#include <cstdint>")
++replace_once("src/util/util_bit.h", "#ifndef _MSC_VER",
++             "#if defined(__i386__) || defined(__x86_64__)\n#ifndef _MSC_VER")
++replace_once("src/util/util_bit.h", '#include "util_likely.h"',
++             '#endif // x86 intrinsics\n#include "util_likely.h"')
++replace_once("src/util/util_bit.h",
++             "#elif defined(__GNUC__) || defined(__clang__)\n    uint32_t res;",
++             "#elif defined(__aarch64__) || defined(__arm__)\n"
++             "    return n ? __builtin_ctz(n) : 32;\n"
++             "    #elif defined(__GNUC__) || defined(__clang__)\n    uint32_t res;")
++replace_once("src/util/util_bit.h",
++             "#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)",
++             "#if defined(__i386__) || defined(__x86_64__)")
++replace_once("src/util/sync/sync_spinlock.h", "_mm_pause();",
++             "#if defined(__aarch64__) || defined(__arm__)\n"
++             "        asm volatile(\"yield\");\n#else\n        _mm_pause();\n#endif")
++replace_once("src/util/util_vector.h", "    __m128 value = _mm_load_ps(a.data);",
++             "#if defined(__aarch64__) || defined(__arm__)\n"
++             "    for (unsigned i = 0; i < 4; ++i) "
++             "result.data[i] = a.data[i] == a.data[i] ? a.data[i] : 0.0f;\n"
++             "#else\n    __m128 value = _mm_load_ps(a.data);")
++replace_once("src/util/util_vector.h", "_mm_store_ps(result.data, value);",
++             "_mm_store_ps(result.data, value);\n#endif")
++
++# Route Vulkan calls through the driver selected by the Android launcher.
++replace_once("src/vulkan/vulkan_loader.cpp",
++             "  static const PFN_vkGetInstanceProcAddr GetInstanceProcAddr = vkGetInstanceProcAddr;",
++             "  extern \"C\" PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr();\n"
++             "  static PFN_vkVoidFunction GetInstanceProcAddr(VkInstance instance, const char* name) {\n"
++             "    return dxvkAndroidGetInstanceProcAddr()(instance, name);\n"
++             "  }")
++replace_once("src/vulkan/vulkan_presenter.cpp",
++             '#include "vulkan_presenter.h"\n',
++             '#include "vulkan_presenter.h"\n'
++             '#ifdef __ANDROID__\n'
++             '#include <vulkan/vulkan_android.h>\n'
++             'extern "C" ANativeWindow* dxvkAndroidGetNativeWindow(HWND);\n'
++             'extern "C" PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr();\n'
++             '#endif\n')
++replace_once(
++    "src/vulkan/vulkan_presenter.cpp",
++    "  VkResult Presenter::createSurface() {\n"
++    "    HINSTANCE instance = reinterpret_cast<HINSTANCE>(\n"
++    "      GetWindowLongPtr(m_window, GWLP_HINSTANCE));\n"
++    "    \n"
++    "    VkWin32SurfaceCreateInfoKHR info;\n"
++    "    info.sType      = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;\n"
++    "    info.pNext      = nullptr;\n"
++    "    info.flags      = 0;\n"
++    "    info.hinstance  = instance;\n"
++    "    info.hwnd       = m_window;\n"
++    "    \n"
++    "    VkResult status = m_vki->vkCreateWin32SurfaceKHR(\n"
++    "      m_vki->instance(), &info, nullptr, &m_surface);\n",
++    "  VkResult Presenter::createSurface() {\n"
++    "    VkResult status;\n"
++    "#ifdef __ANDROID__\n"
++    "    ANativeWindow* window = dxvkAndroidGetNativeWindow(m_window);\n"
++    "    if (!window)\n"
++    "      return VK_ERROR_SURFACE_LOST_KHR;\n"
++    "    auto createSurface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(\n"
++    "      dxvkAndroidGetInstanceProcAddr()(m_vki->instance(), \"vkCreateAndroidSurfaceKHR\"));\n"
++    "    if (!createSurface)\n"
++    "      return VK_ERROR_EXTENSION_NOT_PRESENT;\n"
++    "    VkAndroidSurfaceCreateInfoKHR info = {};\n"
++    "    info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;\n"
++    "    info.window = window;\n"
++    "    status = createSurface(m_vki->instance(), &info, nullptr, &m_surface);\n"
++    "#else\n"
++    "    HINSTANCE instance = reinterpret_cast<HINSTANCE>(\n"
++    "      GetWindowLongPtr(m_window, GWLP_HINSTANCE));\n"
++    "    VkWin32SurfaceCreateInfoKHR info;\n"
++    "    info.sType      = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;\n"
++    "    info.pNext      = nullptr;\n"
++    "    info.flags      = 0;\n"
++    "    info.hinstance  = instance;\n"
++    "    info.hwnd       = m_window;\n"
++    "    status = m_vki->vkCreateWin32SurfaceKHR(\n"
++    "      m_vki->instance(), &info, nullptr, &m_surface);\n"
++    "#endif\n")
++
++# DXVK 1.7.2 treats VK_SUBOPTIMAL_KHR as a failed present on both swapchains.
++for relative in ("src/d3d11/d3d11_swapchain.cpp", "src/d3d9/d3d9_swapchain.cpp"):
++    replace_once(relative, "if (status != VK_SUCCESS)\n      RecreateSwapChain(m_vsync);",
++                 "if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)\n"
++                 "      RecreateSwapChain(m_vsync);")
++
++# Match the Mali feature negotiation used by the AC3 diagnostic build.
++device = output / "src/d3d11/d3d11_device.cpp"
++features = (
++    "independentBlend", "multiViewport", "shaderImageGatherExtended",
++    "dualSrcBlend", "imageCubeArray", "drawIndirectFirstInstance",
++    "fragmentStoresAndAtomics", "multiDrawIndirect", "tessellationShader",
++    "depthClamp", "depthBiasClamp", "fillModeNonSolid", "sampleRateShading",
++    "shaderClipDistance", "shaderCullDistance", "occlusionQueryPrecise",
++    "fullDrawIndexUint32", "vertexPipelineStoresAndAtomics",
++)
++content = device.read_text()
++for feature in features:
++    old = f"enabled.core.features.{feature}"
++    if content.count(old) != 1:
++        raise SystemExit(f"Patch mismatch in d3d11_device.cpp: {feature}")
++    line_start = content.rfind("\n", 0, content.index(old)) + 1
++    line_end = content.index("\n", line_start)
++    line = content[line_start:line_end]
++    if "= VK_TRUE;" not in line:
++        raise SystemExit(f"Unexpected Vulkan feature assignment: {line.strip()}")
++    content = content[:line_start] + line.replace(
++        "= VK_TRUE;", f"= supported.core.features.{feature};"
++    ) + content[line_end:]
++content = content.replace(
++    "enabled.core.features.geometryShader                          = VK_TRUE;",
++    "enabled.core.features.geometryShader = featureLevel >= D3D_FEATURE_LEVEL_10_0 "
++    "? VK_TRUE : VK_FALSE;",
++)
++content = content.replace(
++    "enabled.core.features.shaderStorageImageWriteWithoutFormat    = VK_TRUE;",
++    "enabled.core.features.shaderStorageImageWriteWithoutFormat    = "
++    "supported.core.features.shaderStorageImageWriteWithoutFormat;",
++)
++content = content.replace(
++    "enabled.shaderDrawParameters.shaderDrawParameters             = VK_TRUE;",
++    "enabled.shaderDrawParameters.shaderDrawParameters             = "
++    "supported.shaderDrawParameters.shaderDrawParameters;",
++)
++content = content.replace(
++    "enabled.extTransformFeedback.transformFeedback              = VK_TRUE;",
++    "enabled.extTransformFeedback.transformFeedback              = "
++    "supported.extTransformFeedback.transformFeedback;",
++)
++content = content.replace(
++    "enabled.extTransformFeedback.geometryStreams                = VK_TRUE;",
++    "enabled.extTransformFeedback.geometryStreams                = "
++    "supported.extTransformFeedback.geometryStreams;",
++)
++device.write_text(content)
++
++replace_once("src/dxgi/dxgi_main.cpp",
++             '  Logger Logger::s_instance("dxgi.log");\n', "")
++replace_once("src/d3d9/d3d9_main.cpp",
++             '  Logger Logger::s_instance("d3d9.log");\n', "")
++replace_once("src/util/log/log.cpp", '#include "log.h"\n',
++             '#include "log.h"\n'
++             '#ifdef __ANDROID__\n'
++             '#include <android/log.h>\n'
++             'extern "C" __attribute__((weak)) int nfsRuntimeLog(int, const char*, const char*, ...);\n'
++             '#endif\n')
++replace_once("src/util/log/log.cpp",
++             "        std::cerr << prefix << line << std::endl;\n",
++             "        std::cerr << prefix << line << std::endl;\n"
++             "#ifdef __ANDROID__\n"
++             "        if (level >= LogLevel::Warn)\n"
++             "          (nfsRuntimeLog ? nfsRuntimeLog : __android_log_print)(\n"
++             "            level >= LogLevel::Error ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN,\n"
++             "            \"DXVK\", \"%s\", line.c_str());\n"
++             "#endif\n")
++replace_once("src/d3d11/d3d11_main.cpp",
++             '    if (flId == FeatureLevels) {\n'
++             '      Logger::err("D3D11CoreCreateDevice: Requested feature level not supported");',
++             '    if (flId == FeatureLevels) {\n'
++             '      const auto supported = dxvkAdapter->features();\n'
++             '      Logger::err(str::format("D3D11 Vulkan capabilities: geometryShader=", '
++             'supported.core.features.geometryShader, ", tessellationShader=", '
++             'supported.core.features.tessellationShader, ", shaderClipDistance=", '
++             'supported.core.features.shaderClipDistance, ", shaderCullDistance=", '
++             'supported.core.features.shaderCullDistance, ", depthClamp=", '
++             'supported.core.features.depthClamp, ", sampleRateShading=", '
++             'supported.core.features.sampleRateShading, ", textureCompressionBC=", '
++             'supported.core.features.textureCompressionBC));\n'
++             '      Logger::err("D3D11CoreCreateDevice: Requested feature level not supported");')
++replace_once("src/d3d11/d3d11_main.cpp",
++             "    const D3D_FEATURE_LEVEL fl = pFeatureLevels[flId];",
++             "    const D3D_FEATURE_LEVEL fl = pFeatureLevels[flId];\n"
++             "    if (flId > 0) Logger::warn(str::format("
++             "\"D3D11CoreCreateDevice: selected fallback feature level \", "
++             "static_cast<uint32_t>(fl), \" after rejecting \", flId, "
++             "\" higher levels\"));")
++
++# Keep the three render-pass barrier experiments available in this older core.
++replace_once("src/dxvk/dxvk_context.cpp", "#include <cstring>",
++             "#include <cstring>\n#include <cstdlib>")
++replace_once("src/dxvk/dxvk_context.cpp", "namespace dxvk {\n",
++             "namespace dxvk {\n"
++             "  static inline bool acEnvFlag(const char* name, bool fallback) {\n"
++             "    const char* value = std::getenv(name);\n"
++             "    return value && *value ? *value != '0' : fallback;\n"
++             "  }\n")
++replace_once("src/dxvk/dxvk_context.cpp",
++             "    m_cmd->beginRecording();\n",
++             "    m_cmd->beginRecording();\n"
++             "    if (acEnvFlag(\"AC_VK_HOSTBARRIER\", false)) {\n"
++             "      VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,\n"
++             "        VK_ACCESS_HOST_WRITE_BIT,\n"
++             "        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT\n"
++             "        | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT\n"
++             "        | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT };\n"
++             "      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_STAGE_HOST_BIT,\n"
++             "        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);\n"
++             "    }\n")
++replace_all("src/dxvk/dxvk_context.cpp", "    m_cmd->cmdEndRenderPass();\n",
++            "    m_cmd->cmdEndRenderPass();\n"
++            "    if (acEnvFlag(\"AC_VK_RPFULL\", false)) {\n"
++            "      VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,\n"
++            "        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT\n"
++            "        | VK_ACCESS_SHADER_WRITE_BIT,\n"
++            "        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT\n"
++            "        | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT\n"
++            "        | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT\n"
++            "        | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT\n"
++            "        | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT\n"
++            "        | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT\n"
++            "        | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };\n"
++            "      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer,\n"
++            "        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,\n"
++            "        0, 1, &barrier, 0, nullptr, 0, nullptr);\n"
++            "    }\n")
++replace_once("src/dxvk/dxvk_renderpass.cpp", "namespace dxvk {\n",
++             "namespace dxvk {\n"
++             "  static inline bool acEnvFlag(const char* name, bool fallback) {\n"
++             "    const char* value = std::getenv(name);\n"
++             "    return value && *value ? *value != '0' : fallback;\n"
++             "  }\n")
++replace_once("src/dxvk/dxvk_renderpass.cpp", '#include <algorithm>',
++             '#include <algorithm>\n#include <cstdlib>')
++replace_once("src/dxvk/dxvk_renderpass.cpp",
++             "  VkRenderPass DxvkRenderPass::createRenderPass(const DxvkRenderPassOps& ops) {\n",
++             "  VkRenderPass DxvkRenderPass::createRenderPass(const DxvkRenderPassOps& ops) {\n"
++             "    static const bool acRpBarrier = acEnvFlag(\"AC_VK_RPBARRIER\", false);\n")
++replace_once("src/dxvk/dxvk_renderpass.cpp",
++             "        VK_SUBPASS_EXTERNAL, 0,\n"
++             "        renderStages, renderStages,\n"
++             "        0, renderAccess };",
++             "        VK_SUBPASS_EXTERNAL, 0,\n"
++             "        renderStages | (acRpBarrier ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT\n"
++             "          | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0), renderStages,\n"
++             "        0, renderAccess };")
++replace_all("src/dxvk/dxvk_context.cpp",
++            "    m_cmd->cmdBeginRenderPass(&info, VK_SUBPASS_CONTENTS_INLINE);\n",
++            "    if (acEnvFlag(\"AC_VK_RPBARRIER\", false))\n"
++            "      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer,\n"
++            "        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,\n"
++            "        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,\n"
++            "        0, 0, nullptr, 0, nullptr, 0, nullptr);\n"
++            "    m_cmd->cmdBeginRenderPass(&info, VK_SUBPASS_CONTENTS_INLINE);\n")
++
++version = "native-1.7.2-android-arm64"
++(output / "version.h").write_text(f'#define DXVK_VERSION "{version}"\n')
++(output / "PINNED_REVISION").write_text("1.7.2\n")
++(output / "ANDROID_PREPARE_SHA256").write_text(
++    hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n"
++)
++print("Prepared " + version)
+--- a/gfx/dxvk9/android_wsi172.cpp
++++ b/gfx/dxvk9/android_wsi172.cpp
+@@ -0,0 +1,91 @@
++#include <atomic>
++#include <mutex>
++
++#include <android/native_window.h>
++#include <vulkan/vulkan_android.h>
++
++#include "src/dxvk/dxvk_platform_exts.h"
++#include "src/vulkan/vulkan_presenter.h"
++
++namespace {
++  std::mutex s_windowMutex;
++  ANativeWindow* s_window = nullptr;
++  uintptr_t s_windowGeneration = 0x1000;
++  HWND s_windowHandle = nullptr;
++  uint32_t s_screenWidth = 0;
++  uint32_t s_screenHeight = 0;
++  uint32_t s_renderWidth = 0;
++  uint32_t s_renderHeight = 0;
++  std::atomic<PFN_vkGetInstanceProcAddr> s_instanceProcAddr{ nullptr };
++}
++
++extern "C" void dxvkAndroidSetInstanceProcAddr(PFN_vkGetInstanceProcAddr entry) {
++  s_instanceProcAddr.store(entry);
++}
++
++extern "C" PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr() {
++  auto entry = s_instanceProcAddr.load();
++  return entry ? entry : vkGetInstanceProcAddr;
++}
++
++extern "C" void dxvkAndroidSetWindow(ANativeWindow* window) {
++  std::lock_guard<std::mutex> lock(s_windowMutex);
++  if (s_window == window)
++    return;
++  if (window)
++    ANativeWindow_acquire(window);
++  if (s_window)
++    ANativeWindow_release(s_window);
++  s_window = window;
++  s_screenWidth = window ? ANativeWindow_getWidth(window) : 0;
++  s_screenHeight = window ? ANativeWindow_getHeight(window) : 0;
++  s_windowHandle = window ? reinterpret_cast<HWND>(++s_windowGeneration) : nullptr;
++  if (window && s_renderWidth && s_renderHeight
++      && s_renderWidth < s_screenWidth && s_renderHeight < s_screenHeight)
++    ANativeWindow_setBuffersGeometry(window, s_renderWidth, s_renderHeight, 0);
++}
++
++extern "C" void dxvkAndroidSetRenderSize(uint32_t width, uint32_t height) {
++  std::lock_guard<std::mutex> lock(s_windowMutex);
++  s_renderWidth = width;
++  s_renderHeight = height;
++  if (!s_window)
++    return;
++  if (width && height && width < s_screenWidth && height < s_screenHeight)
++    ANativeWindow_setBuffersGeometry(s_window, width, height, 0);
++  else
++    ANativeWindow_setBuffersGeometry(s_window, s_screenWidth, s_screenHeight, 0);
++}
++
++extern "C" HWND dxvkAndroidGetWindowHandle() {
++  std::lock_guard<std::mutex> lock(s_windowMutex);
++  return s_windowHandle;
++}
++
++extern "C" ANativeWindow* dxvkAndroidGetNativeWindow(HWND handle) {
++  std::lock_guard<std::mutex> lock(s_windowMutex);
++  return handle == s_windowHandle ? s_window : nullptr;
++}
++
++namespace dxvk {
++  DxvkPlatformExts DxvkPlatformExts::s_instance;
++
++  std::string_view DxvkPlatformExts::getName() {
++    return "Android WSI";
++  }
++
++  DxvkNameSet DxvkPlatformExts::getInstanceExtensions() {
++    DxvkNameSet names;
++    names.add(VK_KHR_SURFACE_EXTENSION_NAME);
++    names.add(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
++    return names;
++  }
++
++  DxvkNameSet DxvkPlatformExts::getDeviceExtensions(uint32_t) {
++    return {};
++  }
++
++  void DxvkPlatformExts::initInstanceExtensions() { }
++
++  void DxvkPlatformExts::initDeviceExtensions(const DxvkInstance*) { }
++}
